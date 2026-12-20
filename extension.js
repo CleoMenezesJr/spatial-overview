@@ -14,7 +14,7 @@ import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import * as DND from 'resource:///org/gnome/shell/ui/dnd.js';
 import {FitMode, WorkspacesView} from 'resource:///org/gnome/shell/ui/workspacesView.js';
 import {ControlsState, SMALL_WORKSPACE_RATIO} from 'resource:///org/gnome/shell/ui/overviewControls.js';
-import {HotCorner, MonitorConstraint} from 'resource:///org/gnome/shell/ui/layout.js';
+import {HotCorner, MonitorConstraint, PressureBarrier} from 'resource:///org/gnome/shell/ui/layout.js';
 import {WindowPreview} from 'resource:///org/gnome/shell/ui/windowPreview.js';
 import {Workspace, WorkspaceLayout} from 'resource:///org/gnome/shell/ui/workspace.js';
 
@@ -93,6 +93,10 @@ const ROW_BUMP_REPEAT_TIMEOUT = 400;
 // (layout.js:24-25): the push that takes a drag through a row barrier.
 const ROW_BARRIER_THRESHOLD = 100;
 const ROW_BARRIER_TIMEOUT = 1000;
+// HotCorner's push (layout.js:24-25), for the top edge a moved window is
+// pushed against.
+const WINDOW_EDGE_PRESSURE_THRESHOLD = 100;
+const WINDOW_EDGE_PRESSURE_TIMEOUT = 1000;
 const ROW_SCROLL_DURATION = 300;
 // How long a dragged file rests on a window before it is activated
 // (overview.js:22).
@@ -411,6 +415,7 @@ export default class SpatialOverviewExtension extends Extension {
         this._patchActivitiesChecked();
         this._patchWorkspaceDots();
         this._patchWorkspaceDotWidth();
+        this._watchWindowMoves();
         this._patchHotCorner();
         this._patchPreviewActivate();
         this._patchFitAllLayout();
@@ -1065,6 +1070,7 @@ export default class SpatialOverviewExtension extends Extension {
         this._restoreActivitiesChecked();
         this._restoreWorkspaceDotWidth();
         this._restoreWorkspaceDots();
+        this._unwatchWindowMoves();
         this._restoreHotCorner();
         this._dragActive = false;
 
@@ -1077,7 +1083,6 @@ export default class SpatialOverviewExtension extends Extension {
     _onDragBegin(metaWindow) {
         logTime('_onDragBegin ENTER (zoom-out held back)');
         this._dragActive = true;
-        const self = this;
         this._draggedMetaWindow = metaWindow;
 
         this._dragMotionCount = 0;
@@ -1088,135 +1093,8 @@ export default class SpatialOverviewExtension extends Extension {
         this._dragMonitor = {
             dragMotion: (dragEvent) => {
                 this._draggedMetaWindow = dragEvent.source?.metaWindow || this._draggedMetaWindow;
-                if (!this._activeDraggable && dragEvent.source?._draggable) {
-                    this._activeDraggable = dragEvent.source._draggable;
-                    const draggable = this._activeDraggable;
-
-                    // FIXME downstream: _getRestoreLocation returns
-                    // parentX + parentScale * _dragOrigX (dnd.js:465-470), but
-                    // _dragOrigX is the clone's allocation inside that parent as
-                    // it stood at gesture recognition (dnd.js:202) - a
-                    // FitMode.SINGLE container coordinate - and parentScale is
-                    // the actor's scale transform, which does not move when the
-                    // container's allocation does. So nothing in that sum
-                    // converts the 962px-wide container the drag began in into
-                    // the 423px-wide one it ends in; WorkspaceLayout does the
-                    // miniaturising through slotsScale (workspace.js:683), where
-                    // dnd cannot see it. The snap-back therefore aims at the
-                    // fit-single slot and _onAnimationComplete reparents the
-                    // clone onto the fit-all one (dnd.js:519-524). Their
-                    // difference is the jump.
-                    //
-                    // Ideal upstream fix: record the restore location as a
-                    // fraction of the parent rather than in pixels.
-                    const origParentWidth =
-                        draggable._dragOrigParent?.get_width() ?? 0;
-                    this._origGetRestoreLocation = draggable._getRestoreLocation;
-                    draggable._getRestoreLocation = function () {
-                        const [x, y, scale] =
-                            self._origGetRestoreLocation.call(this);
-                        const parent = this._dragOrigParent;
-                        if (this._dragActorSource || !parent?.get_stage() ||
-                            !(origParentWidth > 0))
-                            return [x, y, scale];
-
-                        const s = parent.get_width() / origParentWidth;
-                        if (s === 1)
-                            return [x, y, scale];
-
-                        // x is parentX + parentScale * _dragOrigX
-                        // (dnd.js:468), so rescaling about the parent's origin
-                        // needs no second reading of parentScale.
-                        const [parentX, parentY] =
-                            parent.get_transformed_position();
-                        logTime('restore location rescaled', {s});
-                        return [
-                            parentX + (x - parentX) * s,
-                            parentY + (y - parentY) * s,
-                            scale * s,
-                        ];
-                    };
-
-                    // FIXME downstream: the ratio above is only as good as the
-                    // moment it is read, and _animateDragEnd eases to a single
-                    // reading taken at the drop (dnd.js:494-505). Upstream can
-                    // afford that: nothing relayouts a workspace mid-drag. Here
-                    // every drag end runs the 400ms zoom-in, so the snap-back
-                    // starts against a container that is still growing and
-                    // would land on the size it had at the drop.
-                    //
-                    // Re-aim it instead, once per allocation of the container
-                    // it returns to: the tween keeps its progress and only its
-                    // end moves. notify::allocation and not a frame callback -
-                    // get_width() on an actor still owing an allocation answers
-                    // with its preferred width, which for WorkspaceLayout is the
-                    // whole workarea (workspace.js:607-609). The 250ms tween
-                    // ends inside the zoom; from there the container lays the
-                    // preview out itself.
-                    //
-                    // Ideal upstream fix: let a drag origin whose geometry is
-                    // animating have the snap-back follow it, the way a drop
-                    // target could invalidate a stale hover.
-                    this._origAnimateDragEnd = draggable._animateDragEnd;
-                    const origAnimateDragEnd = this._origAnimateDragEnd;
-                    draggable._animateDragEnd = function (eventTime, params) {
-                        const parent = this._dragOrigParent;
-                        const zooming = !!self._getWsDisplay()
-                            ?._fitModeAdjustment?.get_transition('value');
-                        // dnd holds its grab until _dragComplete (dnd.js:
-                        // 543-544), so a second Esc or the button release
-                        // reaches _cancelDrag again mid-tween (dnd.js:569-570,
-                        // 450). Its ease removes this one's transitions, which
-                        // stops them unfinished, and onStopped reparents the
-                        // clone where it stands (environment.js:193-195,
-                        // dnd.js:500-502). The tween running already goes to
-                        // the same place.
-                        if (self._snapBackRetarget) {
-                            logTime('snap-back already running');
-                            return;
-                        }
-
-                        origAnimateDragEnd.call(this, eventTime, params);
-                        if (!zooming || !parent || !this._dragActor)
-                            return;
-
-                        logTime('snap-back follows the zoom');
-                        const retarget = () => {
-                            const actor = this._dragActor;
-                            if (!actor || !parent.has_allocation())
-                                return;
-                            const [x, y, scale] = this._getRestoreLocation();
-                            // _restoreDragActor fades in at the location and
-                            // eases opacity alone (dnd.js:481-491).
-                            if (!('x' in params)) {
-                                actor.set_position(x, y);
-                                actor.set_scale(scale, scale);
-                                return;
-                            }
-                            actor.get_transition('x')?.set_to(x);
-                            actor.get_transition('y')?.set_to(y);
-                            actor.get_transition('scale-x')?.set_to(scale);
-                            actor.get_transition('scale-y')?.set_to(scale);
-                        };
-                        self._snapBackRetarget = {
-                            parent,
-                            id: parent.connect('notify::allocation', retarget),
-                        };
-                    };
-
-                    const restoreId = draggable.connect('drag-end', () => {
-                        // The tween ended, or the clone was destroyed under it
-                        // and dnd ended the drag without one.
-                        self._stopSnapBackRetarget();
-                        self._reattachDetachedSlots();
-                        draggable._getRestoreLocation =
-                            self._origGetRestoreLocation;
-                        self._origGetRestoreLocation = null;
-                        draggable._animateDragEnd = self._origAnimateDragEnd;
-                        self._origAnimateDragEnd = null;
-                        draggable.disconnect(restoreId);
-                    });
-                }
+                if (!this._activeDraggable && dragEvent.source?._draggable)
+                    this._patchActiveDraggable(dragEvent.source._draggable);
                 this._maybeScrollRow(dragEvent.x);
                 this._dragMotionCount++;
                 if (this._dragMotionCount % 10 === 1)
@@ -1245,6 +1123,138 @@ export default class SpatialOverviewExtension extends Extension {
                 this._engageSpatialLayout();
                 return GLib.SOURCE_REMOVE;
             });
+    }
+
+    // Read on the first motion of an overview drag; a drag handed over from a
+    // window move is patched as it starts, see _startPreviewDragUnderPointer.
+    _patchActiveDraggable(draggable) {
+        this._activeDraggable = draggable;
+        const self = this;
+
+        // FIXME downstream: _getRestoreLocation returns
+        // parentX + parentScale * _dragOrigX (dnd.js:465-470), but
+        // _dragOrigX is the clone's allocation inside that parent as
+        // it stood at gesture recognition (dnd.js:202) - a
+        // FitMode.SINGLE container coordinate - and parentScale is
+        // the actor's scale transform, which does not move when the
+        // container's allocation does. So nothing in that sum
+        // converts the 962px-wide container the drag began in into
+        // the 423px-wide one it ends in; WorkspaceLayout does the
+        // miniaturising through slotsScale (workspace.js:683), where
+        // dnd cannot see it. The snap-back therefore aims at the
+        // fit-single slot and _onAnimationComplete reparents the
+        // clone onto the fit-all one (dnd.js:519-524). Their
+        // difference is the jump.
+        //
+        // Ideal upstream fix: record the restore location as a
+        // fraction of the parent rather than in pixels.
+        const origParentWidth =
+            draggable._dragOrigParent?.get_width() ?? 0;
+        this._origGetRestoreLocation = draggable._getRestoreLocation;
+        draggable._getRestoreLocation = function () {
+            const [x, y, scale] =
+                self._origGetRestoreLocation.call(this);
+            const parent = this._dragOrigParent;
+            if (this._dragActorSource || !parent?.get_stage() ||
+                !(origParentWidth > 0))
+                return [x, y, scale];
+
+            const s = parent.get_width() / origParentWidth;
+            if (s === 1)
+                return [x, y, scale];
+
+            // x is parentX + parentScale * _dragOrigX
+            // (dnd.js:468), so rescaling about the parent's origin
+            // needs no second reading of parentScale.
+            const [parentX, parentY] =
+                parent.get_transformed_position();
+            logTime('restore location rescaled', {s});
+            return [
+                parentX + (x - parentX) * s,
+                parentY + (y - parentY) * s,
+                scale * s,
+            ];
+        };
+
+        // FIXME downstream: the ratio above is only as good as the
+        // moment it is read, and _animateDragEnd eases to a single
+        // reading taken at the drop (dnd.js:494-505). Upstream can
+        // afford that: nothing relayouts a workspace mid-drag. Here
+        // every drag end runs the 400ms zoom-in, so the snap-back
+        // starts against a container that is still growing and
+        // would land on the size it had at the drop.
+        //
+        // Re-aim it instead, once per allocation of the container
+        // it returns to: the tween keeps its progress and only its
+        // end moves. notify::allocation and not a frame callback -
+        // get_width() on an actor still owing an allocation answers
+        // with its preferred width, which for WorkspaceLayout is the
+        // whole workarea (workspace.js:607-609). The 250ms tween
+        // ends inside the zoom; from there the container lays the
+        // preview out itself.
+        //
+        // Ideal upstream fix: let a drag origin whose geometry is
+        // animating have the snap-back follow it, the way a drop
+        // target could invalidate a stale hover.
+        this._origAnimateDragEnd = draggable._animateDragEnd;
+        const origAnimateDragEnd = this._origAnimateDragEnd;
+        draggable._animateDragEnd = function (eventTime, params) {
+            const parent = this._dragOrigParent;
+            const zooming = !!self._getWsDisplay()
+                ?._fitModeAdjustment?.get_transition('value');
+            // dnd holds its grab until _dragComplete (dnd.js:
+            // 543-544), so a second Esc or the button release
+            // reaches _cancelDrag again mid-tween (dnd.js:569-570,
+            // 450). Its ease removes this one's transitions, which
+            // stops them unfinished, and onStopped reparents the
+            // clone where it stands (environment.js:193-195,
+            // dnd.js:500-502). The tween running already goes to
+            // the same place.
+            if (self._snapBackRetarget) {
+                logTime('snap-back already running');
+                return;
+            }
+
+            origAnimateDragEnd.call(this, eventTime, params);
+            if (!zooming || !parent || !this._dragActor)
+                return;
+
+            logTime('snap-back follows the zoom');
+            const retarget = () => {
+                const actor = this._dragActor;
+                if (!actor || !parent.has_allocation())
+                    return;
+                const [x, y, scale] = this._getRestoreLocation();
+                // _restoreDragActor fades in at the location and
+                // eases opacity alone (dnd.js:481-491).
+                if (!('x' in params)) {
+                    actor.set_position(x, y);
+                    actor.set_scale(scale, scale);
+                    return;
+                }
+                actor.get_transition('x')?.set_to(x);
+                actor.get_transition('y')?.set_to(y);
+                actor.get_transition('scale-x')?.set_to(scale);
+                actor.get_transition('scale-y')?.set_to(scale);
+            };
+            self._snapBackRetarget = {
+                parent,
+                id: parent.connect('notify::allocation', retarget),
+            };
+        };
+
+        const restoreId = draggable.connect('drag-end', () => {
+            // The tween ended, or the clone was destroyed under it
+            // and dnd ended the drag without one.
+            self._stopSnapBackRetarget();
+            self._reattachDetachedSlots();
+            draggable._getRestoreLocation =
+                self._origGetRestoreLocation;
+            self._origGetRestoreLocation = null;
+            draggable._animateDragEnd = self._origAnimateDragEnd;
+            self._origAnimateDragEnd = null;
+            draggable.disconnect(restoreId);
+        });
     }
 
     _engageSpatialLayout() {
@@ -2003,8 +2013,14 @@ export default class SpatialOverviewExtension extends Extension {
 
         const ws = this._getWsDisplay();
 
-        // Fit-all lasts as long as the drag, cancelled ones included.
-        if (this._spatialLayoutActive()) {
+        // Fit-all lasts as long as the drag, cancelled ones included. A drag
+        // handed over from a window move came from the desktop and goes back
+        // there: the overview's leave animation carries the row out
+        // (_finishWindowHandoff).
+        if (this._handoffDrag && this._spatialLayoutActive()) {
+            logTime('_onDragEnd: hand-off drag, the overview carries fit-all out',
+                {isCancel});
+        } else if (this._spatialLayoutActive()) {
             logTime('_onDragEnd: leaving fit-all', {isCancel});
             this._leaveFitAll();
         } else {
@@ -3211,6 +3227,22 @@ export default class SpatialOverviewExtension extends Extension {
             logTime('hot zone', {x, width, centerX, y: this._monitor.y});
         };
 
+        // The constructor binds _toggleOverview to the barrier's 'trigger'
+        // (layout.js:1162), so this has to be in place before
+        // _updateHotCorners rebuilds the corners below. See
+        // _watchWindowMoves for why a window held against the edge needs a
+        // way of its own in.
+        const self = this;
+        proto._spatialOrigToggleOverview = proto._toggleOverview;
+        proto._toggleOverview = function () {
+            if (self._windowMove && !this._monitor.inFullscreen) {
+                this._ripples.playAnimation(this._x, this._y);
+                self._handOffWindowMove('hot edge');
+                return;
+            }
+            proto._spatialOrigToggleOverview.call(this);
+        };
+
         this._hotCornerPatched = true;
         Main.layoutManager._updateHotCorners();
         logTime('_patchHotCorner: hot corner -> top center');
@@ -3223,10 +3255,483 @@ export default class SpatialOverviewExtension extends Extension {
         const proto = HotCorner.prototype;
         proto.setBarrierSize = proto._spatialOrigSetBarrierSize;
         delete proto._spatialOrigSetBarrierSize;
+        proto._toggleOverview = proto._spatialOrigToggleOverview;
+        delete proto._spatialOrigToggleOverview;
 
         this._hotCornerPatched = false;
         Main.layoutManager._updateHotCorners();
         logTime('_restoreHotCorner');
+    }
+
+    // FIXME downstream: a window moved with the mouse belongs to Mutter's
+    // MetaWindowDrag until the button comes up, and the overview cannot
+    // take it from there. Three things stand in the way:
+    //
+    // - Keybindings are not processed while a window drag runs
+    //   (mutter events.c:271-273), so Super never reaches 'overlay-key'.
+    // - Overview.show() hides again when global.display.is_grabbed()
+    //   (overview.js:458-464), which is true for the whole drag. That came
+    //   with gnome-shell!2281 to keep the overview out of a window resize
+    //   (gnome-shell#5181); the hot edge does fire against the barrier and
+    //   is turned away there.
+    // - Meta exposes meta_window_begin_grab_op but nothing that ends or
+    //   hands over a drag in progress, and dnd starts a drag only from an
+    //   StDndStartGesture that saw the press on its own actor (dnd.js:
+    //   133-141).
+    //
+    // So for a mouse move (never a resize, which is what #5181 was about):
+    // Super pressed during the move, or a push against the top edge
+    // (_createWindowEdgeBarrier, and the hot edge when it is on), cancels
+    // the move with Escape from a virtual keyboard - Mutter's own way out of
+    // a mouse move, which puts the window back where it was
+    // (meta-window-drag.c:571-612) - opens the overview once the drag has
+    // ended, and starts the window's preview drag under the pointer that is
+    // still held, by feeding _gestureRecognized the pointer instead of a
+    // gesture. Super is read by polling the modifier state: during the drag
+    // its key events go to the drag's grab (meta-window-drag.c:1946-1952)
+    // and keybindings are skipped.
+    //
+    // Ideal upstream fix: a Mutter API to transfer a window drag to the
+    // compositor's DnD, and Overview letting that one drag through
+    // _syncGrab.
+    _watchWindowMoves() {
+        this._windowMove = null;
+        this._windowHandoff = null;
+        this._handoffDrag = null;
+        this._handoffHidden = null;
+        this._handoffTraceId = 0;
+        this._handoffTraceTimeoutId = 0;
+        this._handoffTraceWindow = null;
+        this._virtualKeyboard = null;
+        // Whatever became of the drag, what the hand-off hid or added is put
+        // back once the overview has gone.
+        Main.overview.connectObject('hidden', () => {
+            const tracing = this._handoffTraceId !== 0;
+            this._restoreHandoffWindow();
+            if (tracing && this._handoffTraceWindow)
+                this._startHandoffTrace(this._handoffTraceWindow, 1500);
+        }, this);
+        global.display.connectObject(
+            'grab-op-begin', (_display, window, op) => {
+                if (op !== Meta.GrabOp.MOVING &&
+                    op !== Meta.GrabOp.MOVING_UNCONSTRAINED)
+                    return;
+                this._beginWindowMove(window);
+            },
+            'grab-op-end', (_display, window) => {
+                if (this._windowMove?.window === window)
+                    this._endWindowMove();
+            },
+            this);
+    }
+
+    _unwatchWindowMoves() {
+        global.display.disconnectObject(this);
+        Main.overview.disconnectObject(this);
+        this._endWindowMove();
+        this._cancelWindowHandoff();
+        this._clearHandoffDrag();
+        this._restoreHandoffWindow();
+        this._virtualKeyboard = null;
+    }
+
+    _superHeld() {
+        const [, , mods] = global.get_pointer();
+        return (mods & (Clutter.ModifierType.MOD4_MASK |
+            Clutter.ModifierType.SUPER_MASK)) !== 0;
+    }
+
+    _beginWindowMove(window) {
+        this._endWindowMove();
+        // Super+drag moves windows (mouse-button-modifier), so a Super held
+        // when the move begins does not count; only a fresh press does.
+        let held = this._superHeld();
+        const move = {window, handingOff: false, pollId: 0, edge: null};
+        move.pollId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 30, () => {
+            const now = this._superHeld();
+            const pressed = now && !held;
+            held = now;
+            if (pressed)
+                this._handOffWindowMove('super');
+            return GLib.SOURCE_CONTINUE;
+        });
+        move.edge = this._createWindowEdgeBarrier();
+        this._windowMove = move;
+        logTime('window move begin', {held});
+    }
+
+    _endWindowMove() {
+        const move = this._windowMove;
+        if (!move)
+            return;
+        this._windowMove = null;
+        GLib.source_remove(move.pollId);
+        this._destroyWindowEdgeBarrier(move.edge);
+        logTime('window move end', {handingOff: move.handingOff});
+        if (!move.handingOff)
+            return;
+        // grab-op-end is emitted before the drag's 'ended'
+        // (meta-window-drag.c:385-426), and only 'ended' clears the drag that
+        // is_grabbed() reads (compositor.c:1727-1734, display.c:1498-1501), so
+        // here Overview.show() would still hide straight away.
+        const handoff = {
+            window: move.window,
+            heldRect: move.heldRect,
+            idleId: 0,
+            watch: null,
+        };
+        handoff.idleId = GLib.idle_add(GLib.PRIORITY_DEFAULT, () => {
+            handoff.idleId = 0;
+            this._openOverviewForHandoff(handoff);
+            return GLib.SOURCE_REMOVE;
+        });
+        this._windowHandoff = handoff;
+    }
+
+    // The top edge of every monitor with nothing above it, while a window is
+    // being moved. With hot corners on, the hot edge (_patchHotCorner) is on
+    // the same line and a push there reaches both; whichever triggers first
+    // hands the move over, and the other finds it handing off.
+    _createWindowEdgeBarrier() {
+        const pressure = new PressureBarrier(
+            WINDOW_EDGE_PRESSURE_THRESHOLD,
+            WINDOW_EDGE_PRESSURE_TIMEOUT,
+            Shell.ActionMode.NORMAL);
+        const monitors = Main.layoutManager.monitors;
+        const barriers = [];
+        for (const mon of monitors) {
+            const covered = monitors.some(m => m !== mon &&
+                m.y + m.height === mon.y &&
+                m.x < mon.x + mon.width && m.x + m.width > mon.x);
+            if (covered)
+                continue;
+            const barrier = new Meta.Barrier({
+                backend: global.backend,
+                x1: mon.x, x2: mon.x + mon.width,
+                y1: mon.y, y2: mon.y,
+                directions: Meta.BarrierDirection.POSITIVE_Y,
+            });
+            pressure.addBarrier(barrier);
+            barriers.push(barrier);
+        }
+        pressure.connect('trigger', () => this._handOffWindowMove('top edge'));
+        return {pressure, barriers};
+    }
+
+    _destroyWindowEdgeBarrier(edge) {
+        if (!edge)
+            return;
+        edge.pressure.destroy();
+        for (const barrier of edge.barriers)
+            barrier.destroy();
+    }
+
+    _handOffWindowMove(reason) {
+        const move = this._windowMove;
+        if (!move || move.handingOff)
+            return;
+        move.handingOff = true;
+        move.heldRect = move.window.get_frame_rect();
+        logTime('window move hand-off', {reason});
+
+        // Escape puts the window back where the move began
+        // (meta-window-drag.c:595-610), and it would be painted there for
+        // the frames before the overview covers it. Hide it, and hold a
+        // clone where it was until the drag actor takes that place: a clone
+        // paints its source at its own opacity (clutter-clone.c:139-148).
+        const actor = move.window.get_compositor_private();
+        if (actor) {
+            const [x, y] = actor.get_transformed_position();
+            const bridge = new Clutter.Clone({source: actor, x, y});
+            Main.uiGroup.add_child(bridge);
+            Main.uiGroup.set_child_above_sibling(bridge, null);
+            this._handoffHidden = {
+                actor,
+                opacity: actor.opacity,
+                bridge,
+                preview: null,
+            };
+            actor.opacity = 0;
+        }
+        this._startHandoffTrace(move.window);
+        if (!this._virtualKeyboard) {
+            const seat = global.stage.get_context().get_backend()
+                .get_default_seat();
+            this._virtualKeyboard = seat.create_virtual_device(
+                Clutter.InputDeviceType.KEYBOARD_DEVICE);
+        }
+        const time = GLib.get_monotonic_time();
+        this._virtualKeyboard.notify_keyval(time, Clutter.KEY_Escape,
+            Clutter.KeyState.PRESSED);
+        this._virtualKeyboard.notify_keyval(time, Clutter.KEY_Escape,
+            Clutter.KeyState.RELEASED);
+    }
+
+    _openOverviewForHandoff(handoff) {
+        if (this._windowHandoff !== handoff)
+            return;
+        if (global.display.is_grabbed() || Main.overview.visible) {
+            logTime('hand-off: overview unavailable', {
+                grabbed: global.display.is_grabbed(),
+                visible: Main.overview.visible,
+            });
+            this._windowHandoff = null;
+            this._restoreHandoffWindow();
+            return;
+        }
+        Main.overview.show();
+        if (!Main.overview.visible) {
+            logTime('hand-off: overview did not show');
+            this._windowHandoff = null;
+            this._restoreHandoffWindow();
+            return;
+        }
+        // The overview hides window_group for as long as it is up
+        // (layout.js:362-368, 992-996), so the window can have its opacity
+        // back now: when the overview leaves, the window takes over from its
+        // preview the way every other window does.
+        this._restoreHandoffOpacity();
+
+        // Same wait as _queueFileEngage: the previews have no allocation
+        // until the workspace has been laid out once.
+        const preview = this._getFitAllWorkspaces()
+            .flatMap(w => w?._container?.get_children() ?? [])
+            .find(p => p.metaWindow === handoff.window);
+        const container = preview?.get_parent();
+        if (!preview || !container) {
+            logTime('hand-off: no preview for the window');
+            this._windowHandoff = null;
+            this._dropHandoffBridge();
+            Main.overview.hide();
+            return;
+        }
+        // Until the drag takes it, the preview stands where Escape put the
+        // window; the bridge is already drawing it where it was held.
+        if (this._handoffHidden) {
+            this._handoffHidden.preview = preview;
+            preview.opacity = 0;
+        }
+        const id = container.connect('notify::allocation', () => {
+            if (!container.layout_manager?._windowSlotsBox ||
+                !preview.has_allocation() || handoff.idleId)
+                return;
+            // notify::allocation comes from inside the allocation pass;
+            // taking the preview out of its parent there leaves every
+            // ancestor owing an allocation.
+            handoff.idleId = GLib.idle_add(GLib.PRIORITY_DEFAULT, () => {
+                handoff.idleId = 0;
+                this._cancelWindowHandoff();
+                this._startPreviewDragUnderPointer(preview, handoff.heldRect);
+                return GLib.SOURCE_REMOVE;
+            });
+        });
+        handoff.watch = {container, id};
+    }
+
+    _cancelWindowHandoff() {
+        const handoff = this._windowHandoff;
+        this._windowHandoff = null;
+        if (!handoff)
+            return;
+        if (handoff.idleId)
+            GLib.source_remove(handoff.idleId);
+        handoff.watch?.container.disconnect(handoff.watch.id);
+    }
+
+    // _gestureRecognized reads the press and the drag start from the
+    // gesture and the sprite from the actor's backend (dnd.js:133-141).
+    // Answer with the pointer, and with a press placed so the drag actor
+    // comes up where the window was held when the move was handed over:
+    // dnd puts it at pointer + (actor origin - press) (dnd.js:191-217,
+    // 258-260), and its shrink to dragActorMaxSize keeps the held point
+    // under the pointer (dnd.js:262-299).
+    //
+    // From there it runs the way a file does (_engageFileFitAll): the row
+    // arrives with the overview, and once the drag is over the overview
+    // leaves and takes the row with it.
+    _startPreviewDragUnderPointer(preview, heldRect) {
+        const draggable = preview._draggable;
+        const [px, py, mods] = global.get_pointer();
+        this._showHandoffPreview();
+        if (!draggable || !(mods & Clutter.ModifierType.BUTTON1_MASK)) {
+            logTime('hand-off: button already released, leaving the overview');
+            this._dropHandoffBridge();
+            Main.overview.hide();
+            return;
+        }
+        const backend = global.stage.get_context().get_backend();
+        const sprite = backend.get_pointer_sprite(global.stage);
+        const [ax, ay] = preview.get_transformed_position();
+        const [aw, ah] = preview.get_transformed_size();
+        // windowContainer holds the window's clone (windowPreview.js:67-86),
+        // at the overview's start the size of the window.
+        const [wx, wy] = (preview.windowContainer ?? preview)
+            .get_transformed_position();
+        const begin = heldRect
+            ? {get_coords: () => [px - (heldRect.x - wx), py - (heldRect.y - wy)]}
+            : {get_coords: () => [ax + aw / 2, ay + ah / 2]};
+        const trigger = {
+            get_coords: () => [px, py],
+            get_time: () => global.get_current_time(),
+        };
+        const gesture = draggable._dndGesture;
+        draggable._dndGesture = {
+            get_point_begin_event: () => begin,
+            get_drag_triggering_event: () => trigger,
+        };
+        preview.get_context = () => ({get_backend: () => ({get_sprite: () => sprite})});
+        try {
+            draggable._gestureRecognized();
+        } finally {
+            draggable._dndGesture = gesture;
+            delete preview.get_context;
+        }
+        this._dropHandoffBridge();
+        if (!draggable._grab) {
+            logTime('hand-off: drag did not start');
+            Main.overview.hide();
+            return;
+        }
+        logTime('hand-off: preview drag started', {
+            px, py, aw, ah, wx, wy,
+            held: heldRect ? [heldRect.x, heldRect.y] : null,
+        });
+
+        // _onDragBegin has run (window-drag-begin) and holds the zoom back;
+        // this one does not zoom, the overview's progress does.
+        this._removeEngageTimeout();
+        // The restore-location fix measures the parent the drag left; on the
+        // first motion that parent would already be the fit-all row.
+        if (this._dragActive && !this._activeDraggable)
+            this._patchActiveDraggable(draggable);
+        this._floatFromDesktop = true;
+        this._engageSpatialLayout();
+
+        const handoffDrag = {draggable, endId: 0, pollId: 0, released: 0};
+        handoffDrag.endId = draggable.connect('drag-end',
+            () => this._finishWindowHandoff());
+        // Seen once in testing: the window stayed on the pointer with the
+        // button already up. Two polls in a row with the button up and no drop
+        // underway, and the drop is made from here.
+        handoffDrag.pollId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 30, () => {
+            const [x, y, m] = global.get_pointer();
+            const dragging = draggable._grab && !draggable._animationInProgress;
+            handoffDrag.released =
+                dragging && !(m & Clutter.ModifierType.BUTTON1_MASK)
+                    ? handoffDrag.released + 1 : 0;
+            if (handoffDrag.released < 2)
+                return GLib.SOURCE_CONTINUE;
+            logTime('hand-off: release missed by the drag, dropping', {x, y});
+            handoffDrag.pollId = 0;
+            draggable._dragActorDropped({
+                get_coords: () => [x, y],
+                get_time: () => global.get_current_time(),
+            });
+            return GLib.SOURCE_REMOVE;
+        });
+        this._handoffDrag = handoffDrag;
+    }
+
+    // 'drag-end' comes once the drop or the snap-back has finished animating
+    // (dnd.js:518-535).
+    _finishWindowHandoff() {
+        logTime('hand-off: drag over, leaving the overview');
+        this._clearHandoffDrag();
+        Main.overview.hide();
+    }
+
+    _clearHandoffDrag() {
+        const handoffDrag = this._handoffDrag;
+        this._handoffDrag = null;
+        if (!handoffDrag)
+            return;
+        if (handoffDrag.pollId)
+            GLib.source_remove(handoffDrag.pollId);
+        handoffDrag.draggable.disconnect(handoffDrag.endId);
+    }
+
+    _restoreHandoffWindow() {
+        this._stopHandoffTrace();
+        this._restoreHandoffOpacity();
+        this._showHandoffPreview();
+        this._dropHandoffBridge();
+        this._handoffHidden = null;
+    }
+
+    _restoreHandoffOpacity() {
+        const hidden = this._handoffHidden;
+        if (hidden?.actor && hidden.actor.get_stage())
+            hidden.actor.opacity = hidden.opacity;
+        if (hidden)
+            hidden.actor = null;
+    }
+
+    _showHandoffPreview() {
+        const hidden = this._handoffHidden;
+        if (hidden?.preview)
+            hidden.preview.opacity = 255;
+        if (hidden)
+            hidden.preview = null;
+    }
+
+    _dropHandoffBridge() {
+        const hidden = this._handoffHidden;
+        hidden?.bridge?.destroy();
+        if (hidden)
+            hidden.bridge = null;
+    }
+
+    // Debug only: one line per painted frame from the hand-off until the
+    // overview has gone.
+    _startHandoffTrace(window, timeout = 0) {
+        this._stopHandoffTrace();
+        if (!DEBUG)
+            return;
+        this._handoffTraceWindow = window;
+        const actor = window.get_compositor_private();
+        let n = 0;
+        if (timeout) {
+            this._handoffTraceTimeoutId = GLib.timeout_add(
+                GLib.PRIORITY_DEFAULT, timeout, () => {
+                    this._handoffTraceTimeoutId = 0;
+                    this._stopHandoffTrace();
+                    this._handoffTraceWindow = null;
+                    return GLib.SOURCE_REMOVE;
+                });
+        }
+        const ws = global.workspace_manager.get_active_workspace();
+        const r = v => (typeof v === 'number' ? Math.round(v * 1000) / 1000 : v);
+        this._handoffTraceId = global.stage.connect('after-paint', () => {
+            const drag = this._handoffDrag?.draggable?._dragActor;
+            const [px, py] = global.get_pointer();
+            logTime('frame', JSON.stringify({
+                n: n++,
+                ov: r(this._getControls()?._stateAdjustment?.value),
+                fit: r(this._getWsDisplay()?._fitModeAdjustment?.value),
+                ovVis: Main.overview.visible,
+                win: actor?.get_stage()
+                    ? [actor.x, actor.y, actor.opacity, actor.visible] : null,
+                drag: drag
+                    ? [r(drag.x), r(drag.y), r(drag.scale_x), drag.opacity]
+                    : null,
+                ptr: [px, py],
+                wg: global.window_group.visible,
+                wins: global.get_window_actors()
+                    .filter(a => a.meta_window?.get_workspace() === ws &&
+                        a !== actor)
+                    .map(a => [Math.round(a.x), Math.round(a.y),
+                        Math.round(a.translation_x), Math.round(a.translation_y)]),
+            }));
+        });
+    }
+
+    _stopHandoffTrace() {
+        if (this._handoffTraceId)
+            global.stage.disconnect(this._handoffTraceId);
+        this._handoffTraceId = 0;
+        if (this._handoffTraceTimeoutId)
+            GLib.source_remove(this._handoffTraceTimeoutId);
+        this._handoffTraceTimeoutId = 0;
     }
 
     _getWorkspaceIndicators() {
