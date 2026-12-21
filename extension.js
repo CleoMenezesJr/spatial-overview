@@ -81,23 +81,22 @@ const ROW_GAP_DURATION = 200;
 // grid. Here the gap's own ROW_GAP_DURATION follows the wait, and 200ms
 // before it read as slow in testing; so did 100ms.
 const ROW_GAP_DELAY = 80;
-// Bumping the pointer against the monitor edge scrolls the row by one
-// workspace and repeats while it stays there - the app grid's page switch
-// (appDisplay.js:850-899), with the page's scroll time (iconGrid.js:13).
-const ROW_BUMP_THRESHOLD = 20;
+// Hovering a row arrow scrolls the row by one workspace and repeats while it
+// stays there - the app grid's page switch (appDisplay.js:850-899), with the
+// page's scroll time (iconGrid.js:13).
 // The app grid repeats every DRAG_PAGE_SWITCH_REPEAT_TIMEOUT (1000ms,
 // appDisplay.js:53); a workspace is a much smaller step than a page, and
-// held at the edge that read as a long wait between scrolls in testing.
+// held on an arrow that read as a long wait between scrolls in testing.
 const ROW_BUMP_REPEAT_TIMEOUT = 400;
-// HOT_CORNER_PRESSURE_THRESHOLD and HOT_CORNER_PRESSURE_TIMEOUT
-// (layout.js:24-25): the push that takes a drag through a row barrier.
-const ROW_BARRIER_THRESHOLD = 100;
-const ROW_BARRIER_TIMEOUT = 1000;
 // HotCorner's push (layout.js:24-25), for the top edge a moved window is
 // pushed against.
 const WINDOW_EDGE_PRESSURE_THRESHOLD = 100;
 const WINDOW_EDGE_PRESSURE_TIMEOUT = 1000;
 const ROW_SCROLL_DURATION = 300;
+// PAGE_INDICATOR_FADE_TIME (appDisplay.js:47).
+const ROW_ARROW_FADE_DURATION = 200;
+// The arrows sit over the row's peek, so they let it show through.
+const ROW_ARROW_OPACITY = 153;
 // How long a dragged file rests on a window before it is activated
 // (overview.js:22).
 const DND_WINDOW_SWITCH_TIMEOUT = 750;
@@ -146,7 +145,9 @@ function computeFitAll(avail, n, portholeSize, spacing, inset = 0) {
 
     const scale = Math.max(Math.min(idealScale, 1.0), MIN_WS_SCALE);
 
-    const wsSize = Math.round(portholeSize * scale);
+    // Rounded down: rounding up overran a row that fits by up to half a
+    // pixel per workspace (seen: 2px with 5), enough to make it scroll.
+    const wsSize = Math.floor(portholeSize * scale);
 
     // What the cap at 1.0 leaves over goes to the margins, not to the gaps,
     // so every gap is the same insert zone.
@@ -198,6 +199,79 @@ class ZoomOutView extends St.Widget {
 
         this._dropPlaceholderRect = null; // { index, x, y, w, h } in ZoomOutView local coords
         this.add_child(this._dropPlaceholder);
+
+        // FIXME downstream: replica of the app grid's page arrows
+        // (appDisplay.js:561-585), centred in the peek at each end of the
+        // row the way BaseAppViewGridLayout centres them in the page
+        // indicators (appDisplay.js:405-428). A drag hovering one scrolls
+        // the row (_maybeScrollRow). Non-reactive, so DnD picks go through
+        // them to this view. Ideal upstream fix: share the arrows with the
+        // app grid as a scrolling-row widget.
+        this._rowArrows = ['previous', 'next'].map(name => {
+            const arrow = new St.Button({
+                style_class: 'page-navigation-arrow',
+                icon_name: `carousel-arrow-${name}-symbolic`,
+                reactive: false,
+            });
+            this.add_child(arrow);
+            return arrow;
+        });
+        this._resetRowArrows();
+    }
+
+    _resetRowArrows() {
+        this._rowArrowY = -1;
+        this._rowArrowShown = [false, false];
+        for (const arrow of this._rowArrows) {
+            arrow.remove_all_transitions();
+            arrow.opacity = 0;
+            arrow.remove_style_pseudo_class('hover');
+        }
+    }
+
+    // y is the row's centre in local coordinates; shown is [left, right].
+    setRowArrows(y, shown) {
+        // Leaving fit-all: a scroll still easing must not bring them back.
+        if (this._hideTimeoutId)
+            shown = [false, false];
+        if (y >= 0 && Math.abs(y - this._rowArrowY) > 0.5) {
+            this._rowArrowY = y;
+            this.queue_relayout();
+        }
+        this._rowArrows.forEach((arrow, i) => {
+            if (this._rowArrowShown[i] === shown[i])
+                return;
+            this._rowArrowShown[i] = shown[i];
+            if (!shown[i])
+                arrow.remove_style_pseudo_class('hover');
+            arrow.ease({
+                opacity: shown[i] ? ROW_ARROW_OPACITY : 0,
+                duration: ROW_ARROW_FADE_DURATION,
+                mode: Clutter.AnimationMode.EASE_OUT_QUAD,
+            });
+        });
+    }
+
+    // The screen-order direction of the shown arrow under the local point,
+    // or 0.
+    rowArrowAt(x, y) {
+        const i = this._rowArrows.findIndex((arrow, j) =>
+            this._rowArrowShown[j] && arrow.allocation.contains(x, y));
+        return i < 0 ? 0 : 2 * i - 1;
+    }
+
+    // rowArrowAt for a stage point; the drag's grab keeps :hover off the
+    // arrow, so it is set here.
+    hoverRowArrow(x, y) {
+        const [ok, lx, ly] = this.transform_stage_point(x, y);
+        const direction = ok ? this.rowArrowAt(lx, ly) : 0;
+        this._rowArrows.forEach((arrow, i) => {
+            if (direction === 2 * i - 1)
+                arrow.add_style_pseudo_class('hover');
+            else
+                arrow.remove_style_pseudo_class('hover');
+        });
+        return direction;
     }
 
     setDropPlaceholderRect(rect) {
@@ -244,6 +318,7 @@ class ZoomOutView extends St.Widget {
         logTime('VIEW.show start (zoom-out)');
         this._removeHideTimeout();
         this._resetDropPlaceholder();
+        this._resetRowArrows();
         this.visible = true;
     }
 
@@ -261,6 +336,7 @@ class ZoomOutView extends St.Widget {
     hide() {
         logTime('VIEW.hide start (zoom-in)');
         this._removeHideTimeout();
+        this.setRowArrows(-1, [false, false]);
         this._hideTimeoutId = GLib.timeout_add(
             GLib.PRIORITY_DEFAULT, ZOOM_IN_DURATION, () => {
                 this._hideTimeoutId = 0;
@@ -290,6 +366,15 @@ class ZoomOutView extends St.Widget {
                 Math.max(1, Math.round(r.h)));
             this._dropPlaceholder.allocate(phBox);
         }
+
+        const width = box.get_width();
+        const peek = rowPreviewWidth(width);
+        const cy = this._rowArrowY >= 0 ? this._rowArrowY : box.get_height() / 2;
+        const [left, right] = this._rowArrows;
+        left.allocate_align_fill(Clutter.ActorBox.new(0, 0, peek, 2 * cy),
+            0.5, 0.5, false, false);
+        right.allocate_align_fill(Clutter.ActorBox.new(width - peek, 0, width, 2 * cy),
+            0.5, 0.5, false, false);
     }
 
     handleDragOver(source, _dragActor, x, y, _time) {
@@ -380,8 +465,7 @@ export default class SpatialOverviewExtension extends Extension {
         this._rowStep = 0;
         this._rowScrollAdj = null;
         this._rowBumpTimeoutId = 0;
-        this._rowBumpX = -1;
-        this._rowBarriers = null;
+        this._rowBumpDirection = 0;
         this._rowWsW = 0;
         this._rowN = 0;
         this._rowWidth = 0;
@@ -540,7 +624,7 @@ export default class SpatialOverviewExtension extends Extension {
         this._fileDragMonitor = {
             dragMotion: dragEvent => {
                 if (dragEvent.source === Main.xdndHandler)
-                    this._maybeScrollRow(dragEvent.x);
+                    this._maybeScrollRow(dragEvent.x, dragEvent.y);
                 return DND.DragMotionResult.CONTINUE;
             },
         };
@@ -608,7 +692,6 @@ export default class SpatialOverviewExtension extends Extension {
         this._cancelFileEngage();
         this._resetFileHover();
         this._resetRowBump();
-        this._destroyRowBarriers();
         this._disconnectFitModeNotify();
         // A zoom-in already under way, or one the overview's own leave
         // animation is carrying, is not ours to start again.
@@ -1058,7 +1141,6 @@ export default class SpatialOverviewExtension extends Extension {
         this._removeEngageTimeout();
         this._removeRowGapTimeout();
         this._resetRowBump();
-        this._destroyRowBarriers();
         this._rowScrollAdj?.remove_transition('value');
         this._rowScrollAdj = null;
         this._stopSnapBackRetarget();
@@ -1095,7 +1177,7 @@ export default class SpatialOverviewExtension extends Extension {
                 this._draggedMetaWindow = dragEvent.source?.metaWindow || this._draggedMetaWindow;
                 if (!this._activeDraggable && dragEvent.source?._draggable)
                     this._patchActiveDraggable(dragEvent.source._draggable);
-                this._maybeScrollRow(dragEvent.x);
+                this._maybeScrollRow(dragEvent.x, dragEvent.y);
                 this._dragMotionCount++;
                 if (this._dragMotionCount % 10 === 1)
                     logTime('dragMotion', {
@@ -1723,6 +1805,7 @@ export default class SpatialOverviewExtension extends Extension {
             this._rowScroll = adj.value;
             for (const view of this._getWsDisplay()?._workspacesViews ?? [])
                 view.queue_relayout();
+            this._syncRowArrows();
             this._revalidateDragHover();
         });
         return this._rowScrollAdj;
@@ -1755,54 +1838,60 @@ export default class SpatialOverviewExtension extends Extension {
             GLib.source_remove(this._rowBumpTimeoutId);
             this._rowBumpTimeoutId = 0;
         }
-        this._rowBumpX = -1;
+        this._rowBumpDirection = 0;
     }
 
-    // AppDisplay._dragMaybeSwitchPageImmediately (appDisplay.js:850-899) for
-    // the fit-all row, scrolling by a workspace where it turns a page, and
-    // repeating while the pointer stays.
+    // AppDisplay's drag page switch (appDisplay.js:850-899) for the fit-all
+    // row, scrolling by a workspace where it turns a page, and repeating
+    // while the pointer stays.
     //
-    // FIXME downstream: upstream turns the bump off whenever there is more
-    // than one monitor, because the push that turns the page is the one that
-    // carries the drag onto the next monitor (appDisplay.js:851-854). An edge
-    // another monitor touches gets a barrier instead (_ensureRowBarriers),
-    // which stops the pointer there the way the edge of the layout does, so
-    // the bump works the same on every edge; pushing on through the barrier
-    // releases it and the drag goes on to the other monitor.
+    // FIXME downstream: upstream switches on a bump against the grid's edge
+    // and turns it off whenever there is more than one monitor, because that
+    // push is the one that carries the drag onto the next monitor
+    // (appDisplay.js:851-854). Here the trigger is hovering the row's arrows
+    // (ZoomOutView._rowArrows), which sit in the peek, away from the edge, so
+    // the edge stays free for the next monitor.
     //
-    // Ideal upstream fix: the same barrier in the app grid.
-    _maybeScrollRow(x) {
-        const mon = Main.layoutManager.primaryMonitor;
-        if (!this._spatialLayoutActive() || !(this._rowOverflow > 0) || !mon) {
+    // Ideal upstream fix: the same hover targets in the app grid.
+    _maybeScrollRow(x, y) {
+        const view = this._zoomOutView;
+        if (!view)
+            return;
+        if (!this._spatialLayoutActive() || !(this._rowOverflow > 0)) {
             this._resetRowBump();
+            view.setRowArrows(-1, [false, false]);
             return;
         }
-        this._ensureRowBarriers(mon);
-        if (this._rowScrollAdj?.get_transition('value'))
+        this._syncRowArrows();
+        const direction = view.hoverRowArrow(x, y);
+        if (direction === this._rowBumpDirection)
             return;
-
-        // Off the monitor the row is on, the pointer is carrying the drag to
-        // another one: whatever it started at the edge stops there.
-        if (x < mon.x || x >= mon.x + mon.width) {
-            this._resetRowBump();
-            return;
-        }
-
-        const start = mon.x + ROW_BUMP_THRESHOLD;
-        const end = mon.x + mon.width - ROW_BUMP_THRESHOLD;
-        if (x > start && x < end) {
-            if (this._rowBumpX >= 0 &&
-                Math.abs(this._rowBumpX - x) > ROW_BUMP_THRESHOLD)
-                this._resetRowBump();
-            return;
-        }
-        if (this._rowBumpX >= 0)
-            return;
-
-        this._startRowScroll(x <= start ? -1 : 1, x);
+        this._resetRowBump();
+        if (direction)
+            this._startRowScroll(direction);
     }
 
-    _startRowScroll(direction, x) {
+    // An arrow at each end the row can still scroll toward, level with it.
+    _syncRowArrows() {
+        const view = this._zoomOutView;
+        if (!view || this._rowScroll === null)
+            return;
+        let y = -1;
+        const [ws] = this._getFitAllWorkspaces();
+        if (ws) {
+            const [, wy] = ws.get_transformed_position();
+            const [, wh] = ws.get_transformed_size();
+            const [ok, , ly] = view.transform_stage_point(0, wy + wh / 2);
+            if (ok)
+                y = ly;
+        }
+        view.setRowArrows(y, [
+            this._rowScroll > 0.5,
+            this._rowScroll < this._rowOverflow - 0.5,
+        ]);
+    }
+
+    _startRowScroll(direction) {
         this._scrollRowBy(direction);
         this._resetRowBump();
         this._rowBumpTimeoutId = GLib.timeout_add(
@@ -1810,69 +1899,7 @@ export default class SpatialOverviewExtension extends Extension {
                 this._scrollRowBy(direction);
                 return GLib.SOURCE_CONTINUE;
             });
-        this._rowBumpX = x;
-    }
-
-    // Whether another monitor touches mon's left (-1) or right (1) edge.
-    _monitorBeyond(mon, direction) {
-        return Main.layoutManager.monitors.some(m => {
-            if (m === mon)
-                return false;
-            const touches = direction < 0
-                ? m.x + m.width === mon.x
-                : m.x === mon.x + mon.width;
-            return touches && m.y < mon.y + mon.height && m.y + m.height > mon.y;
-        });
-    }
-
-    // A barrier on each edge of mon that another monitor touches, blocking
-    // the way out and letting the way back in, as HotCorner's barriers do
-    // (layout.js:1192-1212). Pressure is counted like PressureBarrier's -
-    // HOT_CORNER_PRESSURE_THRESHOLD pixels of push within its timeout
-    // (layout.js:24-25) - but PressureBarrier only reports the push, so the
-    // release that lets the pointer through is done here (Meta.Barrier.release).
-    _ensureRowBarriers(mon) {
-        if (this._rowBarriers)
-            return;
-        this._rowBarriers = [];
-        for (const direction of [-1, 1]) {
-            if (!this._monitorBeyond(mon, direction))
-                continue;
-            const x = direction < 0 ? mon.x : mon.x + mon.width;
-            const barrier = new Meta.Barrier({
-                backend: global.backend,
-                x1: x, x2: x,
-                y1: mon.y, y2: mon.y + mon.height,
-                directions: direction < 0
-                    ? Meta.BarrierDirection.POSITIVE_X
-                    : Meta.BarrierDirection.NEGATIVE_X,
-            });
-            const pressure = {sum: 0, since: 0};
-            barrier.connect('hit', (b, event) => {
-                if (event.time - pressure.since > ROW_BARRIER_TIMEOUT) {
-                    pressure.sum = 0;
-                    pressure.since = event.time;
-                }
-                pressure.sum += Math.abs(event.dx);
-                this._maybeScrollRow(event.x);
-                if (pressure.sum >= ROW_BARRIER_THRESHOLD) {
-                    logTime('row barrier released', {direction});
-                    pressure.sum = 0;
-                    b.release(event);
-                }
-            });
-            barrier.connect('left', () => {
-                pressure.sum = 0;
-            });
-            this._rowBarriers.push(barrier);
-            logTime('row barrier', {direction, x});
-        }
-    }
-
-    _destroyRowBarriers() {
-        for (const barrier of this._rowBarriers ?? [])
-            barrier.destroy();
-        this._rowBarriers = null;
+        this._rowBumpDirection = direction;
     }
 
     // Where a scroll in `direction` (screen order) lands. Like the app grid,
@@ -1986,7 +2013,6 @@ export default class SpatialOverviewExtension extends Extension {
         }
         this._dragActive = false;
         this._resetRowBump();
-        this._destroyRowBarriers();
         // Connected per engage, so it has to go per drag: the adjustment is the
         // shell's own and outlives us, and the next engage would connect a
         // second handler onto it rather than replace this one.
@@ -2799,14 +2825,10 @@ export default class SpatialOverviewExtension extends Extension {
     _getInsertWorkspaceIndex(x, y) {
         if (!Meta.prefs_get_dynamic_workspaces())
             return -1;
-        // The ROW_BUMP_THRESHOLD band at each edge belongs to the scroll
-        // while the row can scroll: where the row happens to stop, a gap can
-        // fall right under it - seen in testing, the gap before the next
-        // workspace sat at x 1261-1285 on a 1280px monitor, so pushing the
-        // edge to scroll opened a new workspace there instead.
-        const width = this._zoomOutView?.width ?? 0;
-        if (this._rowOverflow > 0 &&
-            (x < ROW_BUMP_THRESHOLD || x > width - ROW_BUMP_THRESHOLD))
+        // A row arrow belongs to the scroll: where the row happens to stop, a
+        // gap can fall right under it - seen in testing with the old edge
+        // trigger, so pushing to scroll opened a new workspace instead.
+        if (this._zoomOutView?.rowArrowAt(x, y))
             return -1;
         const {rects, rtl} = this._collectWorkspaceRects();
         if (!this._withinRow(rects, y))
