@@ -781,9 +781,9 @@ export default class SpatialOverviewExtension extends Extension {
     // width by nWorkspaces, so each workspace tries to fill the full monitor
     // width and spacing*(n+1) eats proportional space as n grows. We replace
     // it with a porthole-proportional scale (like ThumbnailsBox) with a
-    // MIN_WS_SCALE floor, so workspaces shrink gracefully and spacing stays
-    // bounded. Ideal upstream fix: add a min-scale property to
-    // WorkspacesView or share the ThumbnailsBox scaling model.
+    // MIN_WS_SCALE floor, so spacing stays bounded. Ideal upstream fix: add
+    // a min-scale property to WorkspacesView or share the ThumbnailsBox
+    // scaling model.
     //
     // Past the floor the row runs off the monitor instead of shrinking
     // further, and _rowScroll says which part of it is on screen.
@@ -1393,12 +1393,10 @@ export default class SpatialOverviewExtension extends Extension {
                 }
             }
 
-            // FIXME downstream: whenever upstream GNOME exposes this flag,
-            // drop this monkey-patch. (Tracked for upstream contribution.)
-            //
-            // _updateWorkspacesState computes workspaceMode = (1 - fitMode) * lerp(...)
-            // which is 0 in FitMode.ALL - causing WindowPreviews to render in
-            // desktop mode (overflowing the shrunken Workspace actor). We
+            // FIXME downstream: _updateWorkspacesState computes
+            // workspaceMode = (1 - fitMode) * lerp(...), which is 0 in
+            // FitMode.ALL, so WindowPreviews render in desktop mode
+            // (overflowing the shrunken Workspace actor). We
             // force stateAdjustment.value = 1 so WindowPreviews rearrange
             // (overview layout) to fit the Workspace rect in FitMode.ALL.
             //
@@ -1412,8 +1410,8 @@ export default class SpatialOverviewExtension extends Extension {
             // right, and 6% of a panel between two inactive neighbours, which
             // dwarfs the spacing the layout actually asks for.
             //
-            // Keep the emphasis, drop the hole: put the row at 1 and grow the
-            // current workspace instead, reusing upstream's own scaleProgress
+            // So the row stays at 1 and the current workspace grows
+            // instead, reusing upstream's own scaleProgress
             // so the accent still hands over smoothly as the scroll position
             // moves. What it grows into is reserved in the row's spacing
             // (computeFitAll), and it is drawn above its neighbours.
@@ -1496,8 +1494,8 @@ export default class SpatialOverviewExtension extends Extension {
                         // last allocated, which is the FitMode.SINGLE one:
                         // _windowSlotsBox is the box it solved for and
                         // _windowSlots the answer (workspace.js:677-680). Pin
-                        // them rather than recomputing - no second opinion to
-                        // disagree with.
+                        // them rather than recomputing, so the fit-all slots
+                        // are the FitMode.SINGLE ones.
                         if (!lm._windowSlotsBox || !lm._windowSlots ||
                             !(lm._windowSlotsBox.get_width() > 0))
                             continue;
@@ -1973,7 +1971,7 @@ export default class SpatialOverviewExtension extends Extension {
     // _queueUpdateDragHover coalesces onto a single idle (dnd.js:364-372), so
     // one call per frame of the zoom costs one pick.
     //
-    // Both guards are load-bearing. _dragActive is already false while the
+    // Both guards are needed. _dragActive is already false while the
     // snap-back runs - dnd emits drag-end from _onAnimationComplete and only
     // reaches _dragComplete afterwards (dnd.js:518-529) - so it is what keeps
     // the zoom-in from re-picking for a drag that is over. _dragActor is what
@@ -2609,7 +2607,7 @@ export default class SpatialOverviewExtension extends Extension {
     // FIXME downstream: the upstream "new-workspace indicator via drop" lives
     // exclusively in ThumbnailsBox (workspaceThumbnail.js:_dropPlaceholder +
     // Main.wm.insertWorkspace). We replicate it on the main WorkspacesView in
-    // FitMode.ALL, which has *no* drop-to-create support upstream.
+    // FitMode.ALL, which has no drop-to-create support upstream.
     //
     // Both _getWorkspaceIndexAt and _getInsertWorkspaceIndex consume the same
     // sorted rect array built by _collectWorkspaceRects().
@@ -3787,8 +3785,8 @@ export default class SpatialOverviewExtension extends Extension {
     //
     // Ideal upstream fix: multiply the scale factor into
     // WorkspaceDot.vfunc_get_preferred_width and queue_relayout on
-    // notify::scale-x, so layout and paint share one source of truth. That
-    // also drops the set_width dance below.
+    // notify::scale-x, so layout and paint read the same scale. That also
+    // makes the set_width calls below unnecessary.
     _patchWorkspaceDots() {
         const box = this._getWorkspaceIndicators();
         const dot = box?.get_first_child();
@@ -4026,7 +4024,8 @@ export default class SpatialOverviewExtension extends Extension {
     // sessionMode.connect('updated') re-runs Panel._updatePanel on every mode
     // change (lock screen, initial setup, logout), which re-inserts each
     // container into the box sessionMode declares for it. _reapplyPanelLayout
-    // re-moves them after the dust settles.
+    // moves them back from its own 'updated' handler, connected after the
+    // panel's.
     //
     // Ideal upstream fix: make panel.left/center/right configurable via
     // GSettings, with sessionMode.js reading the position for each role
@@ -4203,7 +4202,7 @@ export default class SpatialOverviewExtension extends Extension {
     // size and visibility and goes into .clock-display-box on the side away
     // from it, so the dot appearing adds the same width to both ends and the
     // .clock label does not slide. Centered - where upstream puts the clock -
-    // that is the whole point of the pad.
+    // that is what the pad is for.
     //
     // _patchPanelLayout docks the clock in _leftBox, which Panel allocates
     // against the start edge of the screen (panel.js:546-551, mirrored under
