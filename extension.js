@@ -20,6 +20,12 @@ import {HotCorner, MonitorConstraint, PressureBarrier} from 'resource:///org/gno
 import {WindowPreview} from 'resource:///org/gnome/shell/ui/windowPreview.js';
 import {Workspace, WorkspaceLayout} from 'resource:///org/gnome/shell/ui/workspace.js';
 
+import {
+    WORKSPACE_ACTIVE_SCALE, WORKSPACE_REST_GAP,
+    alignedRowScroll, computeFitAll, rowEndReserve, rowPreviewWidth,
+    workspacesToKeep,
+} from './fitAllLayout.js';
+
 const TAG = '[SPATIAL-WS]';
 const DEBUG = GLib.getenv('SPATIAL_WS_DEBUG') !== null;
 const logTime = DEBUG
@@ -27,25 +33,10 @@ const logTime = DEBUG
     : () => {};
 const ZOOM_OUT_DURATION = 210;
 const ZOOM_IN_DURATION = 400;
-// Shorter than ZOOM_IN_DURATION: this zoom-in has the overview's own leave
-// animation queued behind it.
-const ZOOM_IN_ACTIVATE_DURATION = 200;
 const ZOOM_OUT_HOLD_DELAY = 150;
 // The size the app grid draws the workspaces at: SMALL_WORKSPACE_RATIO of
 // the overview's height (overviewControls.js:22, 104-106).
 const MIN_WS_SCALE = SMALL_WORKSPACE_RATIO;
-// Upstream emphasises the current workspace by shrinking every other one to
-// WORKSPACE_INACTIVE_SCALE (0.94, workspacesView.js:25). Same 6% difference,
-// anchored the other way round: the row sits at 1 and the current one grows,
-// so the emphasis spends the gap instead of leaving a hole beside every panel.
-const WORKSPACE_ACTIVE_SCALE = 1.06;
-// The empty space left between fit-all workspaces, which is also exactly
-// the zone that inserts a new one: upstream's own ALL-mode floor,
-// WORKSPACE_MIN_SPACING (workspacesView.js:22,225). The row's spacing adds
-// what the current workspace grows into on one side, so the gap beside it
-// stays this wide too.
-const WORKSPACE_REST_GAP = 24;
-const ACCENT_OVERHANG = (WORKSPACE_ACTIVE_SCALE - 1) / 2;
 const MIN_WORKSPACES = 3;
 const WORKSPACE_DOT_DURATION = 500; // panel.js:114,125
 // FIXME downstream: the active pill is one WorkspaceDot widened by
@@ -102,68 +93,10 @@ const ROW_ARROW_OPACITY = 153;
 // How long a dragged file rests on a window before it is activated
 // (overview.js:22).
 const DND_WINDOW_SWITCH_TIMEOUT = 750;
-// The app grid keeps PAGE_PREVIEW_RATIO of its neighbouring pages in view
-// (appDisplay.js:48).
-const ROW_PREVIEW_RATIO = 0.20;
-
-// How much of the neighbour peeks in at an edge the row can scroll to: half
-// of PAGE_PREVIEW_RATIO per side, as _getIndicatorsWidth gives the app grid
-// (appDisplay.js:221-236).
-function rowPreviewWidth(width) {
-    return Math.round(width * ROW_PREVIEW_RATIO / 2);
-}
-
 // The upstream reading of the reduced-motion setting: movement goes, fades
 // stay (boxpointer.js:86-87,150-153; windowManager.js:1171-1174).
 function useMotion() {
     return St.Settings.get().reducedMotion !== St.ReducedMotion.REDUCE;
-}
-
-// Room kept off the row, split between its two ends, so the drawn row ends
-// WORKSPACE_REST_GAP from the monitor edge - the same empty space that
-// separates two workspaces. The actor reaches inset further than what is
-// drawn, so only the difference is reserved. The half of ROW_GAP_WIDTH the
-// end workspace moves when a gap opens fits inside it.
-function rowEndReserve(inset) {
-    return 2 * Math.max(WORKSPACE_REST_GAP - inset, 0);
-}
-
-// Scale and spacing of the fit-all row. wsSize is a workspace's width,
-// margin the offset that centres a row that fits, and extent the row's
-// length - more than avail once MIN_WS_SCALE no longer fits, which is when
-// the row scrolls. rowEndReserve() is kept off the row's two ends.
-//
-// inset is how far the drawn background sits inside the Workspace actor on
-// each side (_collectWorkspaceRects measures it): the gaps are counted
-// between what is drawn, so the actors themselves may overlap.
-function computeFitAll(avail, n, portholeSize, spacing, inset = 0) {
-    const fullAvail = avail;
-    avail -= rowEndReserve(inset);
-    // idealScale: the largest scale whose workspaces and gaps still fit,
-    // from avail = n * wsSize + (n - 1) * gap(wsSize).
-    const fixedGap = WORKSPACE_REST_GAP - 2 * inset * (1 + ACCENT_OVERHANG);
-    const idealScale = (avail - (n - 1) * fixedGap) /
-        (portholeSize * (n + (n - 1) * ACCENT_OVERHANG));
-
-    const scale = Math.max(Math.min(idealScale, 1.0), MIN_WS_SCALE);
-
-    // Rounded down: rounding up overran a row that fits by up to half a
-    // pixel per workspace (seen: 2px with 5), enough to make it scroll.
-    const wsSize = Math.floor(portholeSize * scale);
-
-    // What the cap at 1.0 leaves over goes to the margins, not to the gaps,
-    // so every gap is the same insert zone.
-    const adjSpacing = n > 1
-        ? WORKSPACE_REST_GAP - 2 * inset +
-            ACCENT_OVERHANG * (wsSize - 2 * inset)
-        : spacing;
-
-    // vfunc_allocate steps by wsSize + adjSpacing (workspacesView.js:380-387),
-    // so this is the row's real extent.
-    const extent = wsSize * n + adjSpacing * (n - 1);
-    const margin = Math.max((fullAvail - extent) / 2, 0);
-
-    return {scale, wsSize, adjSpacing, margin, extent};
 }
 
 const ZoomOutView = GObject.registerClass(
@@ -447,10 +380,6 @@ export default class SpatialOverviewExtension extends Extension {
         this._dragActive = false;
         this._dragMonitor = null;
         this._draggedMetaWindow = null;
-        this._dragBeginId = null;
-        this._dragEndId = null;
-        this._dragCancelledId = null;
-        this._overviewHidingId = null;
         this._fitModeNotifyId = 0;
         this._fitModeNotifyAdj = null;
         this._restoreIdleId = 0;
@@ -476,9 +405,6 @@ export default class SpatialOverviewExtension extends Extension {
         this._fileDragMonitor = null;
         this._fileHoverKey = null;
         this._fileHoverTimeoutId = 0;
-        this._overviewShownId = 0;
-        this._overviewShowingId = 0;
-        this._overviewHiddenId = 0;
         this._controlsUpdateOrig = null;
         this._fileEngageWatch = null;
         this._floatFromDesktop = false;
@@ -503,7 +429,6 @@ export default class SpatialOverviewExtension extends Extension {
         this._patchWorkspaceDotWidth();
         this._watchWindowMoves();
         this._patchHotCorner();
-        this._patchPreviewActivate();
         this._patchFitAllLayout();
         this._patchControlsFitMode();
 
@@ -515,55 +440,56 @@ export default class SpatialOverviewExtension extends Extension {
 
         this._patchMinWorkspaces();
 
-        this._dragBeginId = Main.overview.connect(
+        Main.overview.connectObject(
             'window-drag-begin', (_overview, metaWindow) => {
                 this._onDragBegin(metaWindow);
-            });
-        this._dragEndId = Main.overview.connect(
+            },
             'window-drag-end', () => {
                 logTime('SIGNAL window-drag-end from overview');
                 this._onDragEnd(false);
-            });
-        this._dragCancelledId = Main.overview.connect(
+            },
             'window-drag-cancelled', () => {
                 logTime('SIGNAL window-drag-cancelled from overview');
                 this._onDragEnd(true);
-            });
-        // The zoom-in after a drag can outlive the overview: clicking a window
-        // preview while it runs activates it (workspace.js:1394-1398) and
-        // that hides the overview from under us. The leave animation reads the
-        // workspace geometry, and in FitMode.ALL that geometry is the shrunken
-        // one.
-        this._overviewHidingId = Main.overview.connect('hiding', () => {
-            logTime('overview hiding', {
-                engaged: this._spatialEngaged,
-                fileDrag: this._fileDragActive,
-                fromDesktop: this._floatFromDesktop,
-            });
-            // Entered from the desktop, the overview's state carries the zoom
-            // back down with it; 'hidden' hands the workspaces back.
-            if (this._spatialEngaged && !this._floatFromDesktop)
-                this._leaveFitAll({animate: false});
-            if (this._fileDragActive)
-                this._endFileFitAll();
-        });
+            },
+            // The zoom-in after a drag can outlive the overview: activating a
+            // window while it runs hides the overview from under us. The leave
+            // animation reads the workspace geometry, and in FitMode.ALL that
+            // geometry is the shrunken one.
+            'hiding', () => {
+                logTime('overview hiding', {
+                    engaged: this._spatialEngaged,
+                    fileDrag: this._fileDragActive,
+                    fromDesktop: this._floatFromDesktop,
+                });
+                // Entered from the desktop, the overview's state carries the
+                // zoom back down with it; 'hidden' hands the workspaces back.
+                if (this._spatialEngaged && !this._floatFromDesktop)
+                    this._leaveFitAll({animate: false});
+                if (this._fileDragActive)
+                    this._endFileFitAll();
+            },
+            'showing', () => {
+                if (this._fileDragActive)
+                    this._queueFileEngage();
+            },
+            'hidden', () => {
+                // Whatever became of a handed-over window drag, what the
+                // hand-off hid or added is put back.
+                this._restoreHandoffWindow();
+                if (this._spatialEngaged)
+                    this._leaveFitAll({animate: false});
+            },
+            'shown', () => {
+                if (this._fileDragActive)
+                    this._engageFileFitAll();
+            },
+            this);
 
         Main.xdndHandler.connectObject(
             'drag-begin', () => this._onFileDragBegin(),
             'drag-end', () => this._onFileDragEnd(),
             this);
-        this._overviewShowingId = Main.overview.connect('showing', () => {
-            if (this._fileDragActive)
-                this._queueFileEngage();
-        });
-        this._overviewHiddenId = Main.overview.connect('hidden', () => {
-            if (this._spatialEngaged)
-                this._leaveFitAll({animate: false});
-        });
-        this._overviewShownId = Main.overview.connect('shown', () => {
-            if (this._fileDragActive)
-                this._engageFileFitAll();
-        });
     }
 
     // FIXME downstream: ControlsManager._update writes the fit mode on
@@ -830,7 +756,7 @@ export default class SpatialOverviewExtension extends Extension {
                 global.workspaceManager.nWorkspaces,
                 workarea?.width ?? width,
                 origGetSpacing.call(this, box, fitMode, vertical),
-                self._wsInset);
+                MIN_WS_SCALE, self._wsInset);
             return adjSpacing;
         };
 
@@ -842,29 +768,18 @@ export default class SpatialOverviewExtension extends Extension {
 
             const {nWorkspaces} = global.workspaceManager;
             const [width, height] = box.get_size();
-            const [workspace] = this._workspaces;
             const workarea = Main.layoutManager.getWorkAreaForMonitor(
                 this._monitorIndex);
             const portholeW = workarea?.width ?? width;
 
             const {wsSize: wsW, adjSpacing, margin, extent} =
                 computeFitAll(width, nWorkspaces, portholeW, spacing,
-                    self._wsInset);
+                    MIN_WS_SCALE, self._wsInset);
             let x1 = margin;
-            let rowW = wsW;
-            const [, wsH] = workspace.get_preferred_height(wsW);
-            if (wsH > height) {
-                const [, realW] = workspace.get_preferred_width(height);
-                rowW = realW;
-                x1 = Math.max(
-                    (width - (realW * nWorkspaces +
-                        adjSpacing * (nWorkspaces - 1))) / 2, 0);
-            }
-
             const overflow = Math.max(extent + rowEndReserve(self._wsInset) - width, 0);
             self._rowOverflow = overflow;
-            self._rowStep = rowW + adjSpacing;
-            self._rowWsW = rowW;
+            self._rowStep = wsW + adjSpacing;
+            self._rowWsW = wsW;
             self._rowN = nWorkspaces;
             self._rowWidth = width;
             if (overflow > 0) {
@@ -893,13 +808,15 @@ export default class SpatialOverviewExtension extends Extension {
             fitAllBox.set_origin(x1, box.get_origin()[1]);
             fitAllBox.set_size(wsW, height);
 
-            logTime('fitAllLayout', JSON.stringify({
-                n: nWorkspaces,
-                scale: (wsW / portholeW).toFixed(3),
-                wsW, gap: Math.round(adjSpacing),
-                x1: Math.round(x1), portholeW,
-                overflow: Math.round(overflow),
-            }));
+            if (DEBUG) {
+                logTime('fitAllLayout', JSON.stringify({
+                    n: nWorkspaces,
+                    scale: (wsW / portholeW).toFixed(3),
+                    wsW, gap: Math.round(adjSpacing),
+                    x1: Math.round(x1), portholeW,
+                    overflow: Math.round(overflow),
+                }));
+            }
 
             return fitAllBox;
         };
@@ -1092,34 +1009,7 @@ export default class SpatialOverviewExtension extends Extension {
 
         this._restoreThumbnailsShouldShow();
 
-        if (this._dragBeginId) {
-            Main.overview.disconnect(this._dragBeginId);
-            this._dragBeginId = null;
-        }
-        if (this._dragEndId) {
-            Main.overview.disconnect(this._dragEndId);
-            this._dragEndId = null;
-        }
-        if (this._dragCancelledId) {
-            Main.overview.disconnect(this._dragCancelledId);
-            this._dragCancelledId = null;
-        }
-        if (this._overviewHidingId) {
-            Main.overview.disconnect(this._overviewHidingId);
-            this._overviewHidingId = null;
-        }
-        if (this._overviewShownId) {
-            Main.overview.disconnect(this._overviewShownId);
-            this._overviewShownId = 0;
-        }
-        if (this._overviewShowingId) {
-            Main.overview.disconnect(this._overviewShowingId);
-            this._overviewShowingId = 0;
-        }
-        if (this._overviewHiddenId) {
-            Main.overview.disconnect(this._overviewHiddenId);
-            this._overviewHiddenId = 0;
-        }
+        Main.overview.disconnectObject(this);
         this._restoreControlsFitMode();
         this._cancelFileEngage();
         Main.xdndHandler.disconnectObject(this);
@@ -1148,7 +1038,6 @@ export default class SpatialOverviewExtension extends Extension {
         this._stopSnapBackRetarget();
         this._spatialEngaged = false;
         this._restoreWorkspacesState();
-        this._restorePreviewActivate();
         this._restoreFitAllLayout();
         this._restorePanelLayout();
         this._restoreActivitiesChecked();
@@ -1410,6 +1299,8 @@ export default class SpatialOverviewExtension extends Extension {
             // (overflowing the shrunken Workspace actor). We
             // force stateAdjustment.value = 1 so WindowPreviews rearrange
             // (overview layout) to fit the Workspace rect in FitMode.ALL.
+            // Ideal upstream fix: let the view choose workspaceMode
+            // independently of fitMode.
             //
             // The scale two lines below it (workspacesView.js:264) needs the
             // same treatment and does not get it: every workspace further than
@@ -1490,9 +1381,9 @@ export default class SpatialOverviewExtension extends Extension {
             // Freeze the FitMode.SINGLE answer instead: pin the box and the
             // slots upstream computed for it, then hand the same slots back for
             // the rest of the drag. slotsScale (=containerW/refW,
-            // workspace.js:683) does the miniaturising, so FitMode.ALL is the
-            // fit-single workspace scaled down and nothing re-flows at either
-            // end of the zoom.
+            // workspace.js:683) does the miniaturising, and _floatWindowSlots
+            // moves the slots from that spread to where the windows are on the
+            // desktop as the zoom runs.
             //
             // Ideal upstream fix: let a WorkspacesView in FitMode.ALL ask for a
             // scaled workspace rather than a re-solved one.
@@ -1505,8 +1396,8 @@ export default class SpatialOverviewExtension extends Extension {
                         // last allocated, which is the FitMode.SINGLE one:
                         // _windowSlotsBox is the box it solved for and
                         // _windowSlots the answer (workspace.js:677-680). Pin
-                        // them rather than recomputing, so the fit-all slots
-                        // are the FitMode.SINGLE ones.
+                        // them rather than recomputing: they are the spread
+                        // end of the morph in _floatWindowSlots.
                         if (!lm._windowSlotsBox || !lm._windowSlots ||
                             !(lm._windowSlotsBox.get_width() > 0))
                             continue;
@@ -1911,33 +1802,15 @@ export default class SpatialOverviewExtension extends Extension {
         this._rowBumpDirection = direction;
     }
 
-    // Where a scroll in `direction` (screen order) lands. Like the app grid,
-    // which always keeps PAGE_PREVIEW_RATIO of the neighbouring pages in view
-    // (appDisplay.js:48, 221-236), the workspace brought fully on screen
-    // leaves the next one peeking in by rowPreviewWidth - unless it is the
-    // end of the row, which needs no peek.
     _alignedRowScroll(scroll, direction) {
-        const {_rowStep: step, _rowWsW: wsW, _rowN: n, _rowWidth: width} = this;
-        const peek = rowPreviewWidth(width);
-        const at = s => rowEndReserve(this._wsInset) / 2 + s * step - scroll;
-        if (direction > 0) {
-            let s = 0;
-            while (s < n && at(s) + wsW <= width + 0.5)
-                s++;
-            if (s >= n)
-                return scroll;
-            if (s === n - 1)
-                return this._rowOverflow;
-            return scroll + at(s + 1) - (width - peek);
-        }
-        let s = n - 1;
-        while (s >= 0 && at(s) >= -0.5)
-            s--;
-        if (s < 0)
-            return scroll;
-        if (s === 0)
-            return 0;
-        return scroll + at(s - 1) + wsW - peek;
+        return alignedRowScroll(scroll, direction, {
+            step: this._rowStep,
+            wsW: this._rowWsW,
+            n: this._rowN,
+            width: this._rowWidth,
+            overflow: this._rowOverflow,
+            inset: this._wsInset,
+        });
     }
 
     _resetRowGap() {
@@ -1951,12 +1824,11 @@ export default class SpatialOverviewExtension extends Extension {
     }
 
     _getFitAllWorkspaces() {
-        const display = this._getWsDisplay();
-        for (const v of display?._workspacesViews ?? []) {
+        for (const v of this._getWsDisplay()?._workspacesViews ?? []) {
             if (v?._workspaces?.length > 0)
                 return v._workspaces;
         }
-        return display?._workspacesView?._workspaces ?? [];
+        return [];
     }
 
     // Where a drop past the last workspace goes: the first workspace of the
@@ -2046,8 +1918,6 @@ export default class SpatialOverviewExtension extends Extension {
         // reached from _onDragEnd and _onDragCancelled.
         this._clearDragPlaceholder();
 
-        const ws = this._getWsDisplay();
-
         // Fit-all lasts as long as the drag, cancelled ones included. A drag
         // handed over from a window move came from the desktop and goes back
         // there: the overview's leave animation carries the row out
@@ -2064,70 +1934,11 @@ export default class SpatialOverviewExtension extends Extension {
             this._restoreWorkspacesState();
         }
 
-        if (ws) {
-            for (const view of ws._workspacesViews ?? []) {
-                for (const w of view._workspaces ?? [])
-                    w.reactive = true;
-            }
-        }
-
         if (this._zoomOutView?.visible)
             this._zoomOutView.hide();
     }
 
-    // FIXME downstream: in FitMode.ALL the first click on a preview two
-    // workspaces over is spent selecting that workspace. _onCloneSelected only
-    // activates the window when _shouldLeaveOverview() agrees, and for an
-    // inactive workspace at WINDOW_PICKER it does not (workspace.js:1112-1118,
-    // 1394-1400), so the window needs a second click. That reading fits
-    // FitMode.SINGLE, where the neighbours only peek in from the edges; with
-    // every workspace fully on screen the click already has a target.
-    // Ideal upstream fix: let _shouldLeaveOverview account for the fit mode.
-    //
-    // The hook is _activate and not _onCloneSelected: the latter is bound per
-    // clone at connect time (workspace.js:1340-1341), so replacing it on a
-    // Workspace changes nothing. The click gesture reaches _activate through an
-    // arrow (windowPreview.js:133-134), and the prototype also covers previews
-    // built after the hold started - a cross-workspace drop rebuilds one.
-    _patchPreviewActivate() {
-        if (this._origPreviewActivate)
-            return;
-
-        const self = this;
-        const orig = WindowPreview.prototype._activate;
-        this._origPreviewActivate = orig;
-
-        WindowPreview.prototype._activate = function () {
-            if (!self._spatialLayoutActive()) {
-                orig.call(this);
-                return;
-            }
-
-            const metaWindow = this.metaWindow;
-            const time = global.get_current_time();
-            const wsIndex = metaWindow.get_workspace()?.index() ?? -1;
-            logTime('click on preview: zoom in, then activate', {wsIndex});
-            // The window comes after the zoom-in rather than with it:
-            // Main.activateWindow hides the overview (main.js:857), and the
-            // leave animation starts from whatever picture it finds.
-            self._leaveFitAll({
-                duration: ZOOM_IN_ACTIVATE_DURATION,
-                scrollTo: wsIndex,
-                onDone: () => Main.activateWindow(metaWindow, time),
-            });
-        };
-    }
-
-    _restorePreviewActivate() {
-        if (!this._origPreviewActivate)
-            return;
-
-        WindowPreview.prototype._activate = this._origPreviewActivate;
-        this._origPreviewActivate = null;
-    }
-
-    _leaveFitAll({animate = true, onDone = null, scrollTo = -1,
-        duration = ZOOM_IN_DURATION} = {}) {
+    _leaveFitAll({animate = true} = {}) {
         // The overview is already going. prepareToLeaveOverview freezes each
         // WorkspaceLayout (workspace.js:1300) before 'hiding' is emitted
         // (overview.js:574-575), so the slots are fixed by the time we get here
@@ -2146,7 +1957,6 @@ export default class SpatialOverviewExtension extends Extension {
             // queues a restore. Drop it: this one runs now.
             this._removeRestoreIdle();
             this._restoreWorkspacesState();
-            onDone?.();
             return;
         }
 
@@ -2162,30 +1972,13 @@ export default class SpatialOverviewExtension extends Extension {
             logTime('_leaveFitAll: no zoom-in', {engaged: this._spatialEngaged});
             this._spatialEngaged = false;
             this._restoreWorkspacesState();
-            onDone?.();
             return;
         }
 
-        logTime('_leaveFitAll: starting zoom-in ease to FitMode.SINGLE',
-            {duration, scrollTo});
-        // The zoom-in resolves onto whichever workspace the scroll position
-        // names, so a click two workspaces over has to carry it along.
-        // activate_with_focus gets there on its own, but only afterwards -
-        // _scrollToActive runs off the switch-workspace signal
-        // (workspacesView.js:407-420), which is the slide across that shows up
-        // between the zoom-in and the desktop.
-        const scrollAdj = this._getWsDisplay()?._scrollAdjustment;
-        if (scrollTo >= 0 && scrollAdj && scrollAdj.value !== scrollTo) {
-            scrollAdj.remove_transition('value');
-            scrollAdj.ease(scrollTo, {
-                duration,
-                mode: Clutter.AnimationMode.EASE_OUT_CUBIC,
-            });
-        }
-
+        logTime('_leaveFitAll: starting zoom-in ease to FitMode.SINGLE');
         fitAdj.remove_transition('value');
         fitAdj.ease(FitMode.SINGLE, {
-            duration,
+            duration: ZOOM_IN_DURATION,
             mode: Clutter.AnimationMode.EASE_OUT_CUBIC,
             onStopped: () => {
                 // Not earlier: the ease allocates on every frame, and each
@@ -2198,7 +1991,6 @@ export default class SpatialOverviewExtension extends Extension {
                         this._restoreWorkspacesState();
                         return GLib.SOURCE_REMOVE;
                     });
-                onDone?.();
             },
         });
     }
@@ -2228,12 +2020,6 @@ export default class SpatialOverviewExtension extends Extension {
         }
     }
 
-    // The same rule as _detachDraggedSlots, for the path that re-solves. The
-    // pin holds one array for the whole drag, so dropping the dragged slot
-    // from it once, at the engage, holds; a strategy asked afresh every pass
-    // hands the slot back every pass, and the clone flashes at whatever the
-    // box means inside Main.uiGroup - the top of the screen - until the next
-    // motion event puts it back under the pointer.
     // A foreign strategy lays its windows out over the whole container box
     // it is handed, while the background drawn for the workspace sits inside
     // that box by a margin (_backgroundInset). With mosaicwm's strategy two
@@ -2255,6 +2041,12 @@ export default class SpatialOverviewExtension extends Extension {
             [ix + x * sx, iy + y * sy, sw * sx, sh * sy, child]);
     }
 
+    // The same rule as _detachDraggedSlots, for the path that re-solves. The
+    // pin holds one array for the whole drag, so dropping the dragged slot
+    // from it once, at the engage, holds; a strategy asked afresh every pass
+    // hands the slot back every pass, and the clone flashes at whatever the
+    // box means inside Main.uiGroup - the top of the screen - until the next
+    // motion event puts it back under the pointer.
     _dropDetachedSlots(lm, slots) {
         const container = lm._container;
         if (!container)
@@ -3019,14 +2811,9 @@ export default class SpatialOverviewExtension extends Extension {
                 emptyWorkspaces[workspaceIndex] = false;
             }
 
-            // Index the trailing empty run starts at. Read before the active
-            // workspace is protected, as upstream does, so that being parked
-            // on an empty workspace does not move it.
-            const lastEmptyIndex = emptyWorkspaces.lastIndexOf(false) + 1;
             const activeIndex = workspaceManager.get_active_workspace_index();
 
-            // X occupied, . empty, (parentheses) active. Read here because the
-            // next line overwrites the active workspace's own reading.
+            // X occupied, . empty, (parentheses) active.
             const before = DEBUG
                 ? emptyWorkspaces
                     .map((empty, index) => {
@@ -3036,27 +2823,12 @@ export default class SpatialOverviewExtension extends Extension {
                     .join('')
                 : '';
 
-            emptyWorkspaces[activeIndex] = false;
-
-            const keep = emptyWorkspaces.map(empty => !empty);
-            let kept = keep.reduce((n, k) => n + (k ? 1 : 0), 0);
-
-            // Grow the trailing run: one empty workspace at the end, plus
-            // whatever the floor is still short of. The active workspace can
-            // sit inside that run, so already-kept indices are skipped rather
-            // than counted twice.
-            for (i = lastEmptyIndex; kept < MIN_WORKSPACES || i === lastEmptyIndex; i++) {
-                if (i === keep.length) {
-                    workspaceManager.append_new_workspace(false, time);
-                    keep.push(false);
-                }
-                if (!keep[i]) {
-                    keep[i] = true;
-                    kept++;
-                }
-            }
-
+            const keep = workspacesToKeep(
+                emptyWorkspaces, activeIndex, MIN_WORKSPACES);
             const appended = keep.length - emptyWorkspaces.length;
+            for (i = 0; i < appended; i++)
+                workspaceManager.append_new_workspace(false, time);
+
             const removed = [];
 
             // From the end, so the indices still to visit stay valid.
@@ -3069,7 +2841,7 @@ export default class SpatialOverviewExtension extends Extension {
 
             // Only when the reading changes - this runs several times a second.
             if (DEBUG) {
-                const line = `${before} lastEmpty=${lastEmptyIndex}` +
+                const line = `${before}` +
                     ` +${appended} -[${removed.join(',')}]` +
                     ` => n=${keep.length - removed.length}`;
                 if (line !== lastLine) {
@@ -3327,18 +3099,7 @@ export default class SpatialOverviewExtension extends Extension {
         this._windowHandoff = null;
         this._handoffDrag = null;
         this._handoffHidden = null;
-        this._handoffTraceId = 0;
-        this._handoffTraceTimeoutId = 0;
-        this._handoffTraceWindow = null;
         this._virtualKeyboard = null;
-        // Whatever became of the drag, what the hand-off hid or added is put
-        // back once the overview has gone.
-        Main.overview.connectObject('hidden', () => {
-            const tracing = this._handoffTraceId !== 0;
-            this._restoreHandoffWindow();
-            if (tracing && this._handoffTraceWindow)
-                this._startHandoffTrace(this._handoffTraceWindow, 1500);
-        }, this);
         global.display.connectObject(
             'grab-op-begin', (_display, window, op) => {
                 if (op !== Meta.GrabOp.MOVING &&
@@ -3355,7 +3116,6 @@ export default class SpatialOverviewExtension extends Extension {
 
     _unwatchWindowMoves() {
         global.display.disconnectObject(this);
-        Main.overview.disconnectObject(this);
         this._endWindowMove();
         this._cancelWindowHandoff();
         this._clearHandoffDrag();
@@ -3481,7 +3241,6 @@ export default class SpatialOverviewExtension extends Extension {
             };
             actor.opacity = 0;
         }
-        this._startHandoffTrace(move.window);
         if (!this._virtualKeyboard) {
             const seat = global.stage.get_context().get_backend()
                 .get_default_seat();
@@ -3679,7 +3438,6 @@ export default class SpatialOverviewExtension extends Extension {
     }
 
     _restoreHandoffWindow() {
-        this._stopHandoffTrace();
         this._restoreHandoffOpacity();
         this._showHandoffPreview();
         this._dropHandoffBridge();
@@ -3707,59 +3465,6 @@ export default class SpatialOverviewExtension extends Extension {
         hidden?.bridge?.destroy();
         if (hidden)
             hidden.bridge = null;
-    }
-
-    // Debug only: one line per painted frame from the hand-off until the
-    // overview has gone.
-    _startHandoffTrace(window, timeout = 0) {
-        this._stopHandoffTrace();
-        if (!DEBUG)
-            return;
-        this._handoffTraceWindow = window;
-        const actor = window.get_compositor_private();
-        let n = 0;
-        if (timeout) {
-            this._handoffTraceTimeoutId = GLib.timeout_add(
-                GLib.PRIORITY_DEFAULT, timeout, () => {
-                    this._handoffTraceTimeoutId = 0;
-                    this._stopHandoffTrace();
-                    this._handoffTraceWindow = null;
-                    return GLib.SOURCE_REMOVE;
-                });
-        }
-        const ws = global.workspace_manager.get_active_workspace();
-        const r = v => (typeof v === 'number' ? Math.round(v * 1000) / 1000 : v);
-        this._handoffTraceId = global.stage.connect('after-paint', () => {
-            const drag = this._handoffDrag?.draggable?._dragActor;
-            const [px, py] = global.get_pointer();
-            logTime('frame', JSON.stringify({
-                n: n++,
-                ov: r(this._getControls()?._stateAdjustment?.value),
-                fit: r(this._getWsDisplay()?._fitModeAdjustment?.value),
-                ovVis: Main.overview.visible,
-                win: actor?.get_stage()
-                    ? [actor.x, actor.y, actor.opacity, actor.visible] : null,
-                drag: drag
-                    ? [r(drag.x), r(drag.y), r(drag.scale_x), drag.opacity]
-                    : null,
-                ptr: [px, py],
-                wg: global.window_group.visible,
-                wins: global.get_window_actors()
-                    .filter(a => a.meta_window?.get_workspace() === ws &&
-                        a !== actor)
-                    .map(a => [Math.round(a.x), Math.round(a.y),
-                        Math.round(a.translation_x), Math.round(a.translation_y)]),
-            }));
-        });
-    }
-
-    _stopHandoffTrace() {
-        if (this._handoffTraceId)
-            global.stage.disconnect(this._handoffTraceId);
-        this._handoffTraceId = 0;
-        if (this._handoffTraceTimeoutId)
-            GLib.source_remove(this._handoffTraceTimeoutId);
-        this._handoffTraceTimeoutId = 0;
     }
 
     _getWorkspaceIndicators() {
@@ -3835,10 +3540,7 @@ export default class SpatialOverviewExtension extends Extension {
         // FIXME downstream: a dot the shell eased while these handlers were
         // absent stays wherever the ease stopped. Upstream's scaleIn
         // (panel.js:107-119) has no onStopped, so an ease a reparent cuts
-        // holds the scale it reached; upstream's scaleOutAndDestroy
-        // (panel.js:121-131) destroys from onComplete, which a cut ease never
-        // reaches. The dot stays a child either way and nothing moves it
-        // again.
+        // holds the scale it reached and nothing moves it again.
         //
         // Measured on the running session: a dot sat at scale_x 0 with no
         // transition and _destroying false - invisible, still holding its 8px
@@ -3848,8 +3550,8 @@ export default class SpatialOverviewExtension extends Extension {
         // metadata.json declares no session-modes, so extensionSystem.js:396
         // defaults us to ['user'] and the lock screen disables us mid-ease.
         //
-        // Ideal upstream fix: onStopped instead of onComplete in both, so a
-        // cut ease settles where its own handler decides.
+        // Ideal upstream fix: an onStopped in scaleIn, as scaleOutAndDestroy
+        // has (panel.js:121-131), so a cut ease settles at full size.
         for (const dot of box.get_children()) {
             if (dot.get_transition('scale-x'))
                 continue;
@@ -3891,12 +3593,9 @@ export default class SpatialOverviewExtension extends Extension {
         // _addToPanelBox reparents the Activities container on every
         // sessionMode change (panel.js:711-718), _reapplyPanelLayout again
         // after it. Measured across one such reparent, upstream's scaleIn
-        // (panel.js:107-131) left a dot at scale 0.27 and 8px wide, and its
-        // scaleOutAndDestroy never reached onComplete: the dot stayed a child
-        // with _destroying set, which _getActiveIndicators skips and
-        // _updateExpansion still counts by index.
+        // (panel.js:107-119) left a dot at scale 0.27 and 8px wide.
         //
-        // Ideal upstream fix: these two handlers.
+        // Ideal upstream fix: this onStopped.
         proto.scaleIn = function () {
             this.set({scale_x: 0, scale_y: 0});
             const id = trackWidth(this);
@@ -3931,9 +3630,6 @@ export default class SpatialOverviewExtension extends Extension {
                 mode: Clutter.AnimationMode.EASE_IN_CUBIC,
                 scale_x: 0.0,
                 scale_y: 0.0,
-                // onStopped, not upstream's onComplete: _getActiveIndicators
-                // hands out only dots without _destroying, so nothing else
-                // eases this one.
                 onStopped: () => this.destroy(),
             });
         };

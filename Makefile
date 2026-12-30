@@ -1,8 +1,8 @@
 UUID := spatial-overview@cleomenezesjr.github.io
 DEST := $(HOME)/.local/share/gnome-shell/extensions/$(UUID)
-FILES := extension.js metadata.json stylesheet.css
+FILES := extension.js fitAllLayout.js metadata.json stylesheet.css
 
-.PHONY: install uninstall enable disable lint
+.PHONY: install uninstall enable disable lint test
 
 install: $(FILES)
 	mkdir -p "$(DEST)"
@@ -19,6 +19,9 @@ enable:
 
 disable:
 	gnome-extensions disable "$(UUID)"
+
+test:
+	node --test test.js
 
 # shexli analyses an extension package, so give it one: pointed at the source
 # tree it walks node_modules and aborts over its file limit.

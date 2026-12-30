@@ -11,16 +11,6 @@ export default [
             sourceType: 'module',
             globals: {
                 global: 'readonly',
-                imports: 'readonly',
-                log: 'readonly',
-                logError: 'readonly',
-                print: 'readonly',
-                printerr: 'readonly',
-                _: 'readonly',
-                ngettext: 'readonly',
-                C_: 'readonly',
-                N_: 'readonly',
-                getClass: 'readonly',
             },
         },
         rules: {
@@ -39,6 +29,6 @@ export default [
         },
     },
     {
-        ignores: ['node_modules/', '.opencode/', '.superpowers/', 'docs/', 'eita.txt'],
+        ignores: ['node_modules/', '.opencode/', '.superpowers/', 'docs/'],
     },
 ];

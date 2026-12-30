@@ -20,15 +20,16 @@ make install
 
 ### Without `make`
 
-Copy `extension.js`, `metadata.json` and `stylesheet.css` into the
-extension directory, which must be named after the UUID:
+Copy `extension.js`, `fitAllLayout.js`, `metadata.json` and
+`stylesheet.css` into the extension directory, which must be named after the
+UUID:
 
 ```sh
 git clone https://github.com/CleoMenezesJr/spatial-overview.git
 cd spatial-overview
 dest=~/.local/share/gnome-shell/extensions/spatial-overview@cleomenezesjr.github.io
 mkdir -p "$dest"
-cp extension.js metadata.json stylesheet.css "$dest"
+cp extension.js fitAllLayout.js metadata.json stylesheet.css "$dest"
 ```
 
 ### Enabling
