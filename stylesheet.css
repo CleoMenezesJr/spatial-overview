@@ -4,7 +4,7 @@
    the same workspace-placeholder.svg from gnome-shell-theme.gresource,
    background-size contain, width 18px, no height. Ours is not inside
    .workspace-thumbnails, so it needs its own rule; width is 24px. */
-.placeholder {
+.spatial-drop-placeholder {
   background-image: url("resource:///org/gnome/shell/theme/workspace-placeholder.svg");
   background-size: contain;
   width: 24px;

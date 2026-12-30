@@ -191,7 +191,7 @@ class ZoomOutView extends St.Widget {
         // Ours is an overlay; upstream allocates its placeholder into the row.
         // The room around it comes from _setRowGap.
         this._dropPlaceholder = new St.Bin({
-            style_class: 'placeholder',
+            style_class: 'spatial-drop-placeholder',
             visible: false,
             reactive: false,
             x: 0,
@@ -1179,6 +1179,11 @@ export default class SpatialOverviewExtension extends Extension {
                 this._draggedMetaWindow = dragEvent.source?.metaWindow || this._draggedMetaWindow;
                 if (!this._activeDraggable && dragEvent.source?._draggable)
                     this._patchActiveDraggable(dragEvent.source._draggable);
+                // As ThumbnailsBox._onDragMotion (workspaceThumbnail.js:759-763):
+                // handleDragOver stops being asked once the pointer is off
+                // the view, on another monitor for one.
+                if (!this._zoomOutView?.contains(dragEvent.targetActor))
+                    this._clearDragPlaceholder();
                 this._maybeScrollRow(dragEvent.x, dragEvent.y);
                 this._dragMotionCount++;
                 if (this._dragMotionCount % 10 === 1)
@@ -1359,9 +1364,13 @@ export default class SpatialOverviewExtension extends Extension {
             // The one place the app grid decides anything: whether we engage
             // at all. Everything downstream of here asks _spatialLayoutActive.
             if (ws?._fitModeAdjustment && !self._isInAppGrid()) {
+                // Before the flag: stopping a zoom-in still running calls its
+                // onStopped (_leaveFitAll), which clears the flag and queues a
+                // restore.
+                ws._fitModeAdjustment.remove_transition('value');
+                this._removeRestoreIdle();
                 this._spatialEngaged = true;
                 this._blockWorkspaceCollection();
-                ws._fitModeAdjustment.remove_transition('value');
 
                 // FIXME downstream: _updateDragPosition (dnd.js:373-382) is the
                 // only thing that ever queues a re-pick, so dnd re-reads the
@@ -2956,9 +2965,6 @@ export default class SpatialOverviewExtension extends Extension {
     //
     // Ideal upstream fix: this loop, with MIN_NUM_WORKSPACES from GSettings.
     _patchMinWorkspaces() {
-        if (!Meta.prefs_get_dynamic_workspaces())
-            return;
-
         const tracker = Main.wm._workspaceTracker;
         const proto = tracker?.constructor.prototype;
         if (!proto || proto._spatialOrigCheckWorkspaces)
