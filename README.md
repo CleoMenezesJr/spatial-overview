@@ -49,3 +49,8 @@ GNOME Shell keeps running the code it loaded at login.
 gnome-extensions disable spatial-overview@cleomenezesjr.github.io
 make uninstall   # or: rm -r ~/.local/share/gnome-shell/extensions/spatial-overview@cleomenezesjr.github.io
 ```
+
+## License
+
+GPL-2.0-or-later, like GNOME Shell, from which parts of the code are derived.
+See [LICENSE](LICENSE).

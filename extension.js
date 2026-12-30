@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 // Proof of concept. A pile of shitty monkey-patches whose only real purpose
 // is to document possible upstream changes - see the `FIXME downstream`
 // comments. Don't read the rest.
